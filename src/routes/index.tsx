@@ -1,7 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { FileText, Info } from "lucide-react";
+import { FileText, Info, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { HighlightedRequest } from "@/components/brief/HighlightedRequest";
@@ -10,7 +10,12 @@ import { ReviewPanel } from "@/components/brief/ReviewPanel";
 import { Workspace } from "@/components/brief/Workspace";
 import { Skeleton } from "@/components/ui/skeleton";
 import { analyzeRequest } from "@/lib/analyze-request.functions";
-import { MAX_REQUEST_LENGTH, fallbackAnalysis, type AnalysisResult } from "@/lib/brief";
+import {
+  FALLBACK_MESSAGE,
+  MAX_REQUEST_LENGTH,
+  fallbackAnalysis,
+  type AnalysisResult,
+} from "@/lib/brief";
 
 const TITLE = "BriefReady: turn a vague project request into a clear brief";
 const DESCRIPTION =
@@ -30,10 +35,7 @@ export const Route = createFileRoute("/")({
   component: Index,
 });
 
-interface Run extends AnalysisResult {
-  id: number;
-  request: string;
-}
+type Run = AnalysisResult & { id: number; request: string };
 
 function Index() {
   const [text, setText] = useState("");
@@ -49,7 +51,7 @@ function Index() {
         return await analyse({ data: { text: request } });
       } catch {
         // The server could not be reached: run the same basic checks in the browser.
-        return { analysis: fallbackAnalysis(request), source: "basic" };
+        return { analysis: fallbackAnalysis(request), source: "basic", reason: "unavailable" };
       }
     },
     onSuccess: (result, request) => {
@@ -130,13 +132,29 @@ function Index() {
             <h2 ref={resultsRef} tabIndex={-1} className="sr-only">
               Results
             </h2>
-            {run.source === "basic" && (
+            {run.source === "basic" ? (
               <div
                 role="status"
-                className="flex items-start gap-3 rounded-xl border border-unclear bg-unclear-soft p-4 text-sm font-medium"
+                data-testid="analysis-source"
+                className="flex items-start gap-3 rounded-xl border border-unclear bg-unclear-soft p-4 text-sm"
               >
                 <Info className="mt-0.5 size-4 shrink-0 text-unclear" aria-hidden />
-                AI analysis unavailable, showing basic checks.
+                <p>
+                  <span className="font-semibold">AI analysis unavailable, showing basic checks.</span>{" "}
+                  {FALLBACK_MESSAGE[run.reason]}
+                </p>
+              </div>
+            ) : (
+              <div
+                role="status"
+                data-testid="analysis-source"
+                className="flex items-start gap-3 rounded-xl border border-confirmed bg-confirmed-soft p-4 text-sm"
+              >
+                <Sparkles className="mt-0.5 size-4 shrink-0 text-confirmed" aria-hidden />
+                <p>
+                  <span className="font-semibold">AI analysis used.</span> Every quoted point was checked
+                  word for word against your request.
+                </p>
               </div>
             )}
             <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">

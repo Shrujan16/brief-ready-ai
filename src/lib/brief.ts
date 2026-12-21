@@ -2,7 +2,6 @@ import { z } from "zod";
 
 export const MAX_REQUEST_LENGTH = 4000;
 export const TBC = "To be confirmed";
-export const MAX_HIGH_PRIORITY = 6;
 
 export const CATEGORIES = [
   "deliverable",
@@ -33,31 +32,56 @@ export interface Analysis {
   missing: MissingItem[];
   vague_terms: string[];
 }
-export interface AnalysisResult {
-  analysis: Analysis;
-  source: "ai" | "basic";
-}
+export type FallbackReason = "rate_limited" | "payment_required" | "unavailable";
+export type AnalysisResult =
+  | { analysis: Analysis; source: "ai" }
+  | { analysis: Analysis; source: "basic"; reason: FallbackReason };
 
-const RawAnalysisSchema = z.object({
-  items: z.array(
-    z.object({
-      category: z.enum(CATEGORIES),
-      text: z.string(),
-      status: z.enum(["confirmed", "unclear"]),
-      quote: z.string(),
-      note: z.string(),
-    }),
-  ),
-  missing: z.array(
-    z.object({
-      topic: z.string(),
-      why_it_matters: z.string(),
-      priority: z.enum(["high", "medium", "low"]),
-      question: z.string(),
-    }),
-  ),
-  vague_terms: z.array(z.string()),
+export const MAX_QUESTIONS = 6;
+const MAX_UNCLEAR_TERMS = 4;
+
+export const FALLBACK_MESSAGE: Record<FallbackReason, string> = {
+  rate_limited:
+    "The AI service is receiving too many requests right now (error 429). Please wait a minute and analyse again.",
+  payment_required:
+    "The AI credits for this app have run out (error 402). AI analysis will return once the app owner adds credits.",
+  unavailable: "The AI service could not complete the analysis. Please try again in a moment.",
+};
+
+const RawItemSchema = z.object({
+  category: z.enum(CATEGORIES),
+  text: z.string(),
+  status: z.enum(["confirmed", "unclear"]),
+  quote: z.string(),
+  note: z.string().catch(""),
 });
+const RawMissingSchema = z.object({
+  topic: z.string(),
+  why_it_matters: z.string().catch(""),
+  priority: z.enum(["high", "medium", "low"]).catch("medium"),
+  question: z.string(),
+});
+// The lists must be there; a single malformed entry is dropped instead of failing the analysis.
+const RawAnalysisSchema = z.object({
+  items: z.array(z.unknown()),
+  missing: z.array(z.unknown()).catch([]),
+  vague_terms: z.array(z.unknown()).catch([]),
+});
+
+/** Parses model output, tolerating markdown code fences or stray text around the JSON. */
+export function parseModelJson(text: string): unknown {
+  let body = text.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(body);
+  if (fenced?.[1]) body = fenced[1].trim();
+  try {
+    return JSON.parse(body);
+  } catch {
+    const start = body.indexOf("{");
+    const end = body.lastIndexOf("}");
+    if (start === -1 || end <= start) throw new Error("Model returned no JSON object");
+    return JSON.parse(body.slice(start, end + 1));
+  }
+}
 
 /** Words that sound like requirements but settle nothing. */
 export const VAGUE_TERMS = [
@@ -172,12 +196,17 @@ export function sanitizeAnalysis(request: string, raw: unknown): Analysis {
   const parsed = RawAnalysisSchema.parse(raw);
   const vague_terms = detectVagueTerms(
     request,
-    parsed.vague_terms.filter((t) => t.trim().length > 0 && t.trim().length <= 40),
+    parsed.vague_terms.filter(
+      (t): t is string => typeof t === "string" && t.trim().length > 0 && t.trim().length <= 40,
+    ),
   );
 
   const items: AnalysisItem[] = [];
   const seen = new Set<string>();
-  for (const item of parsed.items) {
+  for (const entry of parsed.items) {
+    const result = RawItemSchema.safeParse(entry);
+    if (!result.success) continue;
+    const item = result.data;
     const text = clip(item.text, 240);
     if (!text) continue;
     const hit = findQuote(request, item.quote);
@@ -196,23 +225,44 @@ export function sanitizeAnalysis(request: string, raw: unknown): Analysis {
     if (items.length >= 30) break;
   }
 
-  let high = 0;
   const missing: MissingItem[] = [];
-  for (const m of parsed.missing) {
+  for (const entry of parsed.missing) {
+    const result = RawMissingSchema.safeParse(entry);
+    if (!result.success) continue;
+    const m = result.data;
     const question = clip(m.question, 240);
     const topic = clip(m.topic, 80);
     if (!question || !topic) continue;
-    let priority = m.priority;
-    if (priority === "high") {
-      if (high >= MAX_HIGH_PRIORITY) priority = "medium";
-      else high += 1;
-    }
-    missing.push({ topic, why_it_matters: clip(m.why_it_matters, 300), priority, question });
-    if (missing.length >= 12) break;
+    missing.push({ topic, why_it_matters: clip(m.why_it_matters, 300), priority: m.priority, question });
   }
-  missing.sort((a, b) => PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority]);
 
-  return { items, missing, vague_terms };
+  return { items, missing: limitMissing(missing, items), vague_terms };
+}
+
+/** Short unclear phrases worth asking about, most important (first found) first. */
+function unclearTerms(items: AnalysisItem[]): string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const item of items) {
+    if (item.status !== "unclear" || item.quote.length > 60) continue;
+    const key = item.quote.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(item.quote);
+    if (terms.length >= MAX_UNCLEAR_TERMS) break;
+  }
+  return terms;
+}
+
+/**
+ * Keeps the total number of client questions at MAX_QUESTIONS: missing decisions by priority,
+ * leaving one slot for the single merged question about unclear wording when there is any.
+ */
+function limitMissing(missing: MissingItem[], items: AnalysisItem[]): MissingItem[] {
+  const slots = MAX_QUESTIONS - (unclearTerms(items).length > 0 ? 1 : 0);
+  return [...missing]
+    .sort((a, b) => PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority])
+    .slice(0, slots);
 }
 
 const DELIVERABLE_WORDS = [
@@ -311,7 +361,14 @@ export function fallbackAnalysis(request: string): Analysis {
     });
   }
 
-  return { items, missing: STANDARD_MISSING.map((m) => ({ ...m })), vague_terms };
+  return {
+    items,
+    missing: limitMissing(
+      STANDARD_MISSING.map((m) => ({ ...m })),
+      items,
+    ),
+    vague_terms,
+  };
 }
 
 export interface Segment {
@@ -395,25 +452,28 @@ export function buildChecklist(analysis: Analysis): ChecklistItem[] {
   return confirmedTexts(analysis, "deliverable").map((text) => ({ id: newId(), text, done: false }));
 }
 
+const quoted = (terms: string[]) => {
+  const parts = terms.map((t) => `“${t}”`);
+  const last = parts.pop() ?? "";
+  return parts.length ? `${parts.join(", ")} and ${last}` : last;
+};
+
+/**
+ * At most MAX_QUESTIONS in total: high-priority missing decisions first, then one merged
+ * question about the unclear wording, then any remaining missing decisions.
+ */
 export function buildQuestions(analysis: Analysis): Question[] {
-  const questions: Question[] = analysis.missing.map((m) => ({
-    id: newId(),
-    text: m.question,
-    priority: m.priority,
-  }));
-  const seen = new Set<string>();
-  for (const item of analysis.items) {
-    if (item.status !== "unclear" || item.quote.length > 60) continue;
-    const key = item.quote.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    questions.push({
-      id: newId(),
-      text: `What exactly do you mean by “${item.quote}”?`,
-      priority: "medium",
-    });
-  }
-  return sortQuestions(questions);
+  const fromMissing = (priorities: Priority[]): Question[] =>
+    analysis.missing
+      .filter((m) => priorities.includes(m.priority))
+      .map((m) => ({ id: newId(), text: m.question, priority: m.priority }));
+  const terms = unclearTerms(analysis.items);
+  const merged: Question[] = terms.length
+    ? [{ id: newId(), text: `What exactly do you mean by ${quoted(terms)}?`, priority: "medium" }]
+    : [];
+  const high = fromMissing(["high"]).slice(0, MAX_QUESTIONS - merged.length);
+  const rest = sortQuestions(fromMissing(["medium", "low"]));
+  return [...high, ...merged, ...rest].slice(0, MAX_QUESTIONS);
 }
 
 export const sortQuestions = (questions: Question[]) =>

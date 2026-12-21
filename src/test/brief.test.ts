@@ -4,8 +4,10 @@ import {
   TBC,
   buildBrief,
   buildChecklist,
+  buildQuestions,
   buildSegments,
   fallbackAnalysis,
+  parseModelJson,
   sanitizeAnalysis,
 } from "@/lib/brief";
 
@@ -47,16 +49,21 @@ describe("sanitizeAnalysis", () => {
     expect(out.items[0]?.status).toBe("unclear");
   });
 
-  it("allows at most 6 high-priority questions", () => {
+  it("keeps at most 6 missing decisions, highest priority first", () => {
     const missing = Array.from({ length: 9 }, (_, i) => ({
       topic: `Topic ${i}`,
       why_it_matters: "",
-      priority: "high",
+      priority: i < 2 ? "low" : "high",
       question: `Question ${i}?`,
     }));
     const out = sanitizeAnalysis(REQUEST, { items: [], missing, vague_terms: [] });
-    expect(out.missing.filter((m) => m.priority === "high")).toHaveLength(6);
-    expect(out.missing).toHaveLength(9);
+    expect(out.missing).toHaveLength(6);
+    expect(out.missing.every((m) => m.priority === "high")).toBe(true);
+  });
+
+  it("drops one malformed item without failing the whole analysis", () => {
+    const out = sanitizeAnalysis(REQUEST, { ...base, items: [item({}), { text: 42 }] });
+    expect(out.items).toHaveLength(1);
   });
 
   it("rejects malformed model output", () => {
@@ -100,5 +107,48 @@ describe("buildSegments", () => {
     expect(segments.map((s) => s.text).join("")).toBe(REQUEST);
     expect(segments.find((s) => s.text === "ASAP")).toMatchObject({ status: "unclear", vague: true });
     expect(segments.find((s) => s.text === "Online store")?.status).toBe("confirmed");
+  });
+});
+
+describe("parseModelJson", () => {
+  it("strips markdown fences before parsing", () => {
+    expect(parseModelJson('```json\n{"items": []}\n```')).toEqual({ items: [] });
+    expect(parseModelJson('Here you go:\n```\n{"items": []}\n```')).toEqual({ items: [] });
+    expect(parseModelJson('{"items": []}')).toEqual({ items: [] });
+  });
+
+  it("throws when there is no JSON", () => {
+    expect(() => parseModelJson("Sorry, I cannot help.")).toThrow();
+  });
+});
+
+describe("buildQuestions", () => {
+  const missing = (n: number, priority: string) =>
+    Array.from({ length: n }, (_, i) => ({
+      topic: `${priority} ${i}`,
+      why_it_matters: "",
+      priority,
+      question: `${priority} question ${i}?`,
+    }));
+  const unclear = (quote: string) =>
+    item({ category: "constraint", text: `${quote} undefined`, status: "unclear", quote });
+
+  it("returns at most 6 questions: high-priority missing first, then one merged unclear question", () => {
+    const analysis = sanitizeAnalysis(REQUEST, {
+      items: [unclear("nice"), unclear("ASAP")],
+      missing: [...missing(2, "medium"), ...missing(7, "high")],
+      vague_terms: [],
+    });
+    const questions = buildQuestions(analysis);
+    expect(questions).toHaveLength(6);
+    expect(questions.slice(0, 5).every((q) => q.priority === "high")).toBe(true);
+    expect(questions[5]?.text).toBe("What exactly do you mean by “nice” and “ASAP”?");
+  });
+
+  it("merges all unclear terms into a single question", () => {
+    const analysis = fallbackAnalysis("Need a simple app ASAP, make it look nice");
+    const questions = buildQuestions(analysis);
+    expect(questions.length).toBeLessThanOrEqual(6);
+    expect(questions.filter((q) => q.text.startsWith("What exactly do you mean by"))).toHaveLength(1);
   });
 });
