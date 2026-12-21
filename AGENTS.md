@@ -28,3 +28,9 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+
+- Analysis runs in one public server function (`src/lib/analyze-request.functions.ts`), not a Supabase edge function: this stack has none. Why: TanStack Start on Workers.
+- All model output passes through `sanitizeAnalysis` in `src/lib/brief.ts` before it reaches the UI, and the request text is never stored or logged. Why: assumptions must never appear as facts.
+- `src/lib/brief.ts` stays client-safe: the browser reuses its fallback checks and formatters.
